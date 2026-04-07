@@ -1,0 +1,533 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  Serverless RAG Document Chatbot — Upload PDFs to S3, ask questions via API.
+  Uses Amazon Bedrock (Titan Embeddings + LLM generation), OpenSearch Serverless (vector
+  search), Lambda, API Gateway, and S3. Fully IaC, no servers to manage.
+
+# ---------------------------------------------------------------------------
+# Parameters
+# ---------------------------------------------------------------------------
+Parameters:
+
+  DeploymentBucket:
+    Type: String
+    Description: S3 bucket where Lambda deployment ZIPs are staged by build_and_deploy.sh
+
+  CollectionName:
+    Type: String
+    Default: rag-chatbot
+    Description: OpenSearch Serverless collection name (lowercase, no spaces)
+
+  IndexName:
+    Type: String
+    Default: documents
+
+  EmbeddingModel:
+    Type: String
+    Default: amazon.titan-embed-text-v2:0
+
+  GenerationModel:
+    Type: String
+    Default: amazon.nova-micro-v1:0
+
+  ChunkSize:
+    Type: Number
+    Default: 500
+
+  ChunkOverlap:
+    Type: Number
+    Default: 50
+
+  TopK:
+    Type: Number
+    Default: 5
+
+# ---------------------------------------------------------------------------
+# Resources
+# ---------------------------------------------------------------------------
+Resources:
+
+  # -------------------------------------------------------------------------
+  # OpenSearch Serverless — Encryption Policy (required before collection)
+  # -------------------------------------------------------------------------
+  OSEncryptionPolicy:
+    Type: AWS::OpenSearchServerless::SecurityPolicy
+    Properties:
+      Name: !Sub "${CollectionName}-enc"
+      Type: encryption
+      Policy: !Sub >-
+        {"Rules":[{"ResourceType":"collection","Resource":["collection/${CollectionName}"]}],"AWSOwnedKey":true}
+
+  # -------------------------------------------------------------------------
+  # OpenSearch Serverless — Network Policy (public access for Lambda)
+  # -------------------------------------------------------------------------
+  OSNetworkPolicy:
+    Type: AWS::OpenSearchServerless::SecurityPolicy
+    Properties:
+      Name: !Sub "${CollectionName}-net"
+      Type: network
+      Policy: !Sub >-
+        [{"Rules":[{"ResourceType":"collection","Resource":["collection/${CollectionName}"]},{"ResourceType":"dashboard","Resource":["collection/${CollectionName}"]}],"AllowFromPublic":true}]
+
+  # -------------------------------------------------------------------------
+  # OpenSearch Serverless — Collection
+  # -------------------------------------------------------------------------
+  OSCollection:
+    Type: AWS::OpenSearchServerless::Collection
+    DependsOn:
+      - OSEncryptionPolicy
+      - OSNetworkPolicy
+    Properties:
+      Name: !Ref CollectionName
+      Type: VECTORSEARCH
+      Description: Vector store for RAG chatbot document embeddings
+
+  # -------------------------------------------------------------------------
+  # IAM Roles
+  # -------------------------------------------------------------------------
+  IngestionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${AWS::StackName}-ingestion-role"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: IngestionAccess
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: S3ReadDocuments
+                Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:ListBucket
+                Resource:
+                  - !Sub "arn:aws:s3:::${AWS::StackName}-docs-${AWS::AccountId}"
+                  - !Sub "arn:aws:s3:::${AWS::StackName}-docs-${AWS::AccountId}/*"
+              - Sid: BedrockEmbed
+                Effect: Allow
+                Action: bedrock:InvokeModel
+                Resource: !Sub "arn:aws:bedrock:${AWS::Region}::foundation-model/${EmbeddingModel}"
+              - Sid: OpenSearchAccess
+                Effect: Allow
+                Action: aoss:APIAccessAll
+                Resource: !Sub "arn:aws:aoss:${AWS::Region}:${AWS::AccountId}:collection/*"
+
+  QueryRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${AWS::StackName}-query-role"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: QueryAccess
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: BedrockModels
+                Effect: Allow
+                Action: bedrock:InvokeModel
+                Resource:
+                  - !Sub "arn:aws:bedrock:${AWS::Region}::foundation-model/${EmbeddingModel}"
+                  - !Sub "arn:aws:bedrock:${AWS::Region}::foundation-model/${GenerationModel}"
+              - Sid: OpenSearchAccess
+                Effect: Allow
+                Action: aoss:APIAccessAll
+                Resource: !Sub "arn:aws:aoss:${AWS::Region}:${AWS::AccountId}:collection/*"
+
+  # -------------------------------------------------------------------------
+  # OpenSearch Serverless — Data Access Policy
+  # Must reference role ARNs, so depends on roles being created first.
+  # -------------------------------------------------------------------------
+  OSAccessPolicy:
+    Type: AWS::OpenSearchServerless::AccessPolicy
+    DependsOn:
+      - IngestionRole
+      - QueryRole
+    Properties:
+      Name: !Sub "${CollectionName}-access"
+      Type: data
+      Policy: !Sub >-
+        [{"Description":"Lambda read/write access","Rules":[{"ResourceType":"index","Resource":["index/${CollectionName}/*"],"Permission":["aoss:CreateIndex","aoss:DescribeIndex","aoss:ReadDocument","aoss:WriteDocument","aoss:UpdateIndex","aoss:DeleteIndex"]},{"ResourceType":"collection","Resource":["collection/${CollectionName}"],"Permission":["aoss:CreateCollectionItems","aoss:DescribeCollectionItems","aoss:UpdateCollectionItems"]}],"Principal":["${IngestionRole.Arn}","${QueryRole.Arn}"]}]
+
+  # -------------------------------------------------------------------------
+  # Lambda — Ingestion
+  # -------------------------------------------------------------------------
+  IngestionFunction:
+    Type: AWS::Lambda::Function
+    DependsOn:
+      - OSCollection
+      - IngestionRole
+    Properties:
+      FunctionName: !Sub "${AWS::StackName}-ingestion"
+      Runtime: python3.11
+      Handler: handler.handler
+      Role: !GetAtt IngestionRole.Arn
+      Code:
+        S3Bucket: !Ref DeploymentBucket
+        S3Key: lambda/ingestion.zip
+      Timeout: 900
+      MemorySize: 512
+      Environment:
+        Variables:
+          OPENSEARCH_ENDPOINT: !GetAtt OSCollection.CollectionEndpoint
+          INDEX_NAME:          !Ref IndexName
+          EMBEDDING_MODEL:     !Ref EmbeddingModel
+          CHUNK_SIZE:          !Sub "${ChunkSize}"
+          CHUNK_OVERLAP:       !Sub "${ChunkOverlap}"
+
+  # Allow S3 to invoke the ingestion Lambda.
+  # We compute the bucket ARN using the known naming pattern to avoid a
+  # circular dependency between the bucket and the Lambda.
+  IngestionLambdaS3Permission:
+    Type: AWS::Lambda::Permission
+    DependsOn: IngestionFunction
+    Properties:
+      FunctionName: !GetAtt IngestionFunction.Arn
+      Action: lambda:InvokeFunction
+      Principal: s3.amazonaws.com
+      SourceArn: !Sub "arn:aws:s3:::${AWS::StackName}-docs-${AWS::AccountId}"
+
+  # -------------------------------------------------------------------------
+  # S3 — Document Bucket (created after Lambda + permission to avoid circ dep)
+  # -------------------------------------------------------------------------
+  DocumentsBucket:
+    Type: AWS::S3::Bucket
+    DependsOn:
+      - IngestionFunction
+      - IngestionLambdaS3Permission
+    Properties:
+      BucketName: !Sub "${AWS::StackName}-docs-${AWS::AccountId}"
+      CorsConfiguration:
+        CorsRules:
+          - AllowedOrigins: ["*"]
+            AllowedMethods: [PUT]
+            AllowedHeaders: ["*"]
+            MaxAge: 3000
+      NotificationConfiguration:
+        LambdaConfigurations:
+          - Event: "s3:ObjectCreated:*"
+            Filter:
+              S3Key:
+                Rules:
+                  - Name: suffix
+                    Value: ".pdf"
+            Function: !GetAtt IngestionFunction.Arn
+          - Event: "s3:ObjectCreated:*"
+            Filter:
+              S3Key:
+                Rules:
+                  - Name: suffix
+                    Value: ".txt"
+            Function: !GetAtt IngestionFunction.Arn
+          - Event: "s3:ObjectCreated:*"
+            Filter:
+              S3Key:
+                Rules:
+                  - Name: suffix
+                    Value: ".md"
+            Function: !GetAtt IngestionFunction.Arn
+          - Event: "s3:ObjectCreated:*"
+            Filter:
+              S3Key:
+                Rules:
+                  - Name: suffix
+                    Value: ".docx"
+            Function: !GetAtt IngestionFunction.Arn
+          - Event: "s3:ObjectCreated:*"
+            Filter:
+              S3Key:
+                Rules:
+                  - Name: suffix
+                    Value: ".csv"
+            Function: !GetAtt IngestionFunction.Arn
+          - Event: "s3:ObjectCreated:*"
+            Filter:
+              S3Key:
+                Rules:
+                  - Name: suffix
+                    Value: ".json"
+            Function: !GetAtt IngestionFunction.Arn
+
+  # -------------------------------------------------------------------------
+  # Lambda — Query
+  # -------------------------------------------------------------------------
+  QueryFunction:
+    Type: AWS::Lambda::Function
+    DependsOn:
+      - OSCollection
+      - QueryRole
+    Properties:
+      FunctionName: !Sub "${AWS::StackName}-query"
+      Runtime: python3.11
+      Handler: handler.handler
+      Role: !GetAtt QueryRole.Arn
+      Code:
+        S3Bucket: !Ref DeploymentBucket
+        S3Key: lambda/query.zip
+      Timeout: 60
+      MemorySize: 256
+      Environment:
+        Variables:
+          OPENSEARCH_ENDPOINT: !GetAtt OSCollection.CollectionEndpoint
+          INDEX_NAME:          !Ref IndexName
+          EMBEDDING_MODEL:     !Ref EmbeddingModel
+          GENERATION_MODEL:    !Ref GenerationModel
+          TOP_K:               !Sub "${TopK}"
+
+  # -------------------------------------------------------------------------
+  # IAM Role — Presign Lambda
+  # -------------------------------------------------------------------------
+  PresignRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${AWS::StackName}-presign-role"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: PresignAccess
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: S3PutObject
+                Effect: Allow
+                Action: s3:PutObject
+                Resource: !Sub "arn:aws:s3:::${AWS::StackName}-docs-${AWS::AccountId}/*"
+
+  # -------------------------------------------------------------------------
+  # Lambda — Presign (generates pre-signed S3 upload URLs for the frontend)
+  # -------------------------------------------------------------------------
+  PresignFunction:
+    Type: AWS::Lambda::Function
+    DependsOn: PresignRole
+    Properties:
+      FunctionName: !Sub "${AWS::StackName}-presign"
+      Runtime: python3.11
+      Handler: handler.handler
+      Role: !GetAtt PresignRole.Arn
+      Code:
+        S3Bucket: !Ref DeploymentBucket
+        S3Key: lambda/presign.zip
+      Timeout: 10
+      MemorySize: 128
+      Environment:
+        Variables:
+          DOCUMENTS_BUCKET: !Sub "${AWS::StackName}-docs-${AWS::AccountId}"
+
+  # -------------------------------------------------------------------------
+  # Frontend — S3 Static Website Bucket (public read, no CloudFront needed)
+  # -------------------------------------------------------------------------
+  FrontendBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub "${AWS::StackName}-frontend-${AWS::AccountId}"
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls:       false
+        BlockPublicPolicy:     false
+        IgnorePublicAcls:      false
+        RestrictPublicBuckets: false
+      WebsiteConfiguration:
+        IndexDocument: index.html
+        ErrorDocument: index.html
+
+  FrontendBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref FrontendBucket
+      PolicyDocument:
+        Statement:
+          - Effect: Allow
+            Principal: "*"
+            Action: s3:GetObject
+            Resource: !Sub "${FrontendBucket.Arn}/*"
+
+  # -------------------------------------------------------------------------
+  # API Gateway — REST API
+  # -------------------------------------------------------------------------
+  ChatApi:
+    Type: AWS::ApiGateway::RestApi
+    Properties:
+      Name: !Sub "${AWS::StackName}-api"
+      Description: RAG Chatbot REST API
+
+  ChatResource:
+    Type: AWS::ApiGateway::Resource
+    Properties:
+      RestApiId: !Ref ChatApi
+      ParentId:  !GetAtt ChatApi.RootResourceId
+      PathPart:  chat
+
+  ChatMethod:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId:         !Ref ChatApi
+      ResourceId:        !Ref ChatResource
+      HttpMethod:        POST
+      AuthorizationType: NONE
+      Integration:
+        Type:                  AWS_PROXY
+        IntegrationHttpMethod: POST
+        Uri: !Sub
+          - "arn:aws:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${FnArn}/invocations"
+          - FnArn: !GetAtt QueryFunction.Arn
+
+  # OPTIONS for CORS preflight
+  ChatOptionsMethod:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId:         !Ref ChatApi
+      ResourceId:        !Ref ChatResource
+      HttpMethod:        OPTIONS
+      AuthorizationType: NONE
+      Integration:
+        Type: MOCK
+        RequestTemplates:
+          application/json: '{"statusCode": 200}'
+        IntegrationResponses:
+          - StatusCode: 200
+            ResponseParameters:
+              method.response.header.Access-Control-Allow-Headers: "'Content-Type'"
+              method.response.header.Access-Control-Allow-Methods: "'POST,OPTIONS'"
+              method.response.header.Access-Control-Allow-Origin:  "'*'"
+      MethodResponses:
+        - StatusCode: 200
+          ResponseParameters:
+            method.response.header.Access-Control-Allow-Headers: true
+            method.response.header.Access-Control-Allow-Methods: true
+            method.response.header.Access-Control-Allow-Origin:  true
+
+  # /upload-url resource
+  UploadUrlResource:
+    Type: AWS::ApiGateway::Resource
+    Properties:
+      RestApiId: !Ref ChatApi
+      ParentId:  !GetAtt ChatApi.RootResourceId
+      PathPart:  upload-url
+
+  UploadUrlMethod:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId:         !Ref ChatApi
+      ResourceId:        !Ref UploadUrlResource
+      HttpMethod:        POST
+      AuthorizationType: NONE
+      Integration:
+        Type:                  AWS_PROXY
+        IntegrationHttpMethod: POST
+        Uri: !Sub
+          - "arn:aws:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${FnArn}/invocations"
+          - FnArn: !GetAtt PresignFunction.Arn
+
+  UploadUrlOptionsMethod:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId:         !Ref ChatApi
+      ResourceId:        !Ref UploadUrlResource
+      HttpMethod:        OPTIONS
+      AuthorizationType: NONE
+      Integration:
+        Type: MOCK
+        RequestTemplates:
+          application/json: '{"statusCode": 200}'
+        IntegrationResponses:
+          - StatusCode: 200
+            ResponseParameters:
+              method.response.header.Access-Control-Allow-Headers: "'Content-Type'"
+              method.response.header.Access-Control-Allow-Methods: "'POST,OPTIONS'"
+              method.response.header.Access-Control-Allow-Origin:  "'*'"
+      MethodResponses:
+        - StatusCode: 200
+          ResponseParameters:
+            method.response.header.Access-Control-Allow-Headers: true
+            method.response.header.Access-Control-Allow-Methods: true
+            method.response.header.Access-Control-Allow-Origin:  true
+
+  ApiDeployment:
+    Type: AWS::ApiGateway::Deployment
+    DependsOn:
+      - ChatMethod
+      - ChatOptionsMethod
+      - UploadUrlMethod
+      - UploadUrlOptionsMethod
+    Properties:
+      RestApiId:   !Ref ChatApi
+      StageName:   prod
+      Description: "chat+upload-url endpoints with CORS"
+
+  PresignLambdaApiPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !GetAtt PresignFunction.Arn
+      Action:        lambda:InvokeFunction
+      Principal:     apigateway.amazonaws.com
+      SourceArn: !Sub "arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${ChatApi}/*/*"
+
+  QueryLambdaApiPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !GetAtt QueryFunction.Arn
+      Action:        lambda:InvokeFunction
+      Principal:     apigateway.amazonaws.com
+      SourceArn: !Sub "arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${ChatApi}/*/*"
+
+# ---------------------------------------------------------------------------
+# Outputs
+# ---------------------------------------------------------------------------
+Outputs:
+
+  ChatApiEndpoint:
+    Description: POST to this URL with {"question":"..."} to chat
+    Value: !Sub "https://${ChatApi}.execute-api.${AWS::Region}.amazonaws.com/prod/chat"
+    Export:
+      Name: !Sub "${AWS::StackName}-ChatApiEndpoint"
+
+  DocumentsBucketName:
+    Description: Upload PDFs here to index them
+    Value: !Ref DocumentsBucket
+    Export:
+      Name: !Sub "${AWS::StackName}-DocumentsBucket"
+
+  OpenSearchEndpoint:
+    Description: OpenSearch Serverless collection endpoint
+    Value: !GetAtt OSCollection.CollectionEndpoint
+    Export:
+      Name: !Sub "${AWS::StackName}-OSEndpoint"
+
+  ApiBaseUrl:
+    Description: API Gateway base URL (used by frontend)
+    Value: !Sub "https://${ChatApi}.execute-api.${AWS::Region}.amazonaws.com/prod"
+    Export:
+      Name: !Sub "${AWS::StackName}-ApiBaseUrl"
+
+  FrontendBucketName:
+    Description: S3 bucket hosting the frontend
+    Value: !Ref FrontendBucket
+    Export:
+      Name: !Sub "${AWS::StackName}-FrontendBucket"
+
+  FrontendUrl:
+    Description: S3 static website URL for the web UI
+    Value: !Sub "http://${FrontendBucket}.s3-website-${AWS::Region}.amazonaws.com"
+    Export:
+      Name: !Sub "${AWS::StackName}-FrontendUrl"
